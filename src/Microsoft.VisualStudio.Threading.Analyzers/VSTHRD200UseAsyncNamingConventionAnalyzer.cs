@@ -38,6 +38,17 @@ public class VSTHRD200UseAsyncNamingConventionAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    [Flags]
+    private enum ApiSurface
+    {
+        None = 0,
+        Public = 1,
+        Internal = 2,
+        Friend = Internal,
+        Private = 4,
+        All = Public | Internal | Private,
+    }
+
     /// <inheritdoc />
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => ImmutableArray.Create(
         AddAsyncDescriptor,
@@ -61,9 +72,49 @@ public class VSTHRD200UseAsyncNamingConventionAnalyzer : DiagnosticAnalyzer
         });
     }
 
+    private static bool IsInConfiguredApiSurface(IMethodSymbol method, AnalyzerConfigOptionsProvider options)
+    {
+        // Enum.TryParse also accepts numbers. Only accept named visibility groups.
+        if (method.Locations[0].SourceTree is not SyntaxTree tree
+            || !options.GetOptions(tree).TryGetValue("dotnet_code_quality." + Id + ".api_surface", out string? value)
+            || value is not { Length: > 0 }
+            || !char.IsLetter(value[0])
+            || !Enum.TryParse(value, ignoreCase: true, out ApiSurface surface))
+        {
+            return true;
+        }
+
+        return (surface & GetEffectiveVisibility(method)) != 0;
+    }
+
+    private static ApiSurface GetEffectiveVisibility(IMethodSymbol method)
+    {
+        if (method.MethodKind == MethodKind.LocalFunction)
+        {
+            return ApiSurface.Private;
+        }
+
+        // A method cannot be more visible than any of its containing types.
+        ApiSurface visibility = ApiSurface.Public;
+        for (ISymbol? symbol = method; symbol is not null; symbol = symbol.ContainingType)
+        {
+            switch (symbol.DeclaredAccessibility)
+            {
+                case Accessibility.Private:
+                    return ApiSurface.Private;
+                case Accessibility.Internal:
+                case Accessibility.ProtectedAndInternal:
+                    visibility = ApiSurface.Internal;
+                    break;
+            }
+        }
+
+        return visibility;
+    }
+
     private void AnalyzeLocalFunction(OperationAnalysisContext context, CommonInterest.AwaitableTypeTester awaitableTypes, ImmutableArray<CommonInterest.TypeMatchSpec> asyncSuffixRequiredTypes)
     {
-        if (this.AnalyzeMethodSymbol(context.Compilation, ((ILocalFunctionOperation)context.Operation).Symbol, awaitableTypes, asyncSuffixRequiredTypes, context.CancellationToken) is Diagnostic diagnostic)
+        if (this.AnalyzeMethodSymbol(context.Compilation, context.Options, ((ILocalFunctionOperation)context.Operation).Symbol, awaitableTypes, asyncSuffixRequiredTypes, context.CancellationToken) is Diagnostic diagnostic)
         {
             context.ReportDiagnostic(diagnostic);
         }
@@ -71,7 +122,7 @@ public class VSTHRD200UseAsyncNamingConventionAnalyzer : DiagnosticAnalyzer
 
     private void AnalyzeNode(SymbolAnalysisContext context, CommonInterest.AwaitableTypeTester awaitableTypes, ImmutableArray<CommonInterest.TypeMatchSpec> asyncSuffixRequiredTypes)
     {
-        if (this.AnalyzeMethodSymbol(context.Compilation, (IMethodSymbol)context.Symbol, awaitableTypes, asyncSuffixRequiredTypes, context.CancellationToken) is Diagnostic diagnostic)
+        if (this.AnalyzeMethodSymbol(context.Compilation, context.Options, (IMethodSymbol)context.Symbol, awaitableTypes, asyncSuffixRequiredTypes, context.CancellationToken) is Diagnostic diagnostic)
         {
             context.ReportDiagnostic(diagnostic);
         }
@@ -79,6 +130,7 @@ public class VSTHRD200UseAsyncNamingConventionAnalyzer : DiagnosticAnalyzer
 
     private Diagnostic? AnalyzeMethodSymbol(
         Compilation compilation,
+        AnalyzerOptions options,
         IMethodSymbol methodSymbol,
         CommonInterest.AwaitableTypeTester awaitableTypes,
         ImmutableArray<CommonInterest.TypeMatchSpec> asyncSuffixRequiredTypes,
@@ -118,6 +170,11 @@ public class VSTHRD200UseAsyncNamingConventionAnalyzer : DiagnosticAnalyzer
 
             if (hasAsyncFocusedReturnType)
             {
+                if (!IsInConfiguredApiSurface(methodSymbol, options.AnalyzerConfigOptionsProvider))
+                {
+                    return null;
+                }
+
                 // We actively encourage folks to use the Async keyword only for clearly async-focused types.
                 // Not just any awaitable, since some stray extension method shouldn't change the world for everyone.
                 ImmutableDictionary<string, string?>? properties = ImmutableDictionary<string, string?>.Empty

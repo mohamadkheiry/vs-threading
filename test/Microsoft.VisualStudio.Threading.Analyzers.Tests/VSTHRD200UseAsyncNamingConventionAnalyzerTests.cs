@@ -11,6 +11,133 @@ public class VSTHRD200UseAsyncNamingConventionAnalyzerTests
     private static readonly DiagnosticDescriptor RemoveSuffixDescriptor = VSTHRD200UseAsyncNamingConventionAnalyzer.RemoveAsyncDescriptor;
 
     [Fact]
+    public async Task ApiSurface_RequiresSuffixOnlyOnSelectedMethods()
+    {
+        string source = """
+            using System.Threading.Tasks;
+
+            public class Service
+            {
+                public Task {|#0:Read|}() => null;
+                internal Task {|#1:Write|}() => null;
+                private Task Save() => null;
+                private void {|#2:ResetAsync|}() { }
+
+                public void Run()
+                {
+                    Task Load() => null;
+                    _ = Load();
+                }
+            }
+            """;
+
+        var test = new CSVerify.Test { TestCode = source };
+        test.TestState.AnalyzerConfigFiles.Add(("/.editorconfig", "[*.cs]\ndotnet_code_quality.VSTHRD200.api_surface = PUBLIC, internal"));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(AddSuffixDescriptor).WithLocation(0));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(AddSuffixDescriptor).WithLocation(1));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(RemoveSuffixDescriptor).WithLocation(2));
+        await test.RunAsync();
+    }
+
+    [Fact]
+    public async Task PublicApiSurface_UsesEffectiveVisibilityAndPerFileOptions()
+    {
+        string source = """
+            using System.Threading.Tasks;
+
+            public class Service
+            {
+                protected Task {|#0:Read|}() => null;
+                protected internal Task {|#1:Write|}() => null;
+                private protected Task Save() => null;
+            }
+
+            internal class Helper
+            {
+                public Task Load() => null;
+            }
+            """;
+
+        var test = new CSVerify.Test();
+        test.TestState.Sources.Add(("/0/Service.cs", source));
+        test.TestState.Sources.Add(("/0/Unconfigured.cs", "class Other { private System.Threading.Tasks.Task {|#2:Run|}() => null; }"));
+        test.TestState.AnalyzerConfigFiles.Add(("/.editorconfig", "[Service.cs]\ndotnet_code_quality.VSTHRD200.api_surface = public"));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(AddSuffixDescriptor).WithLocation(0));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(AddSuffixDescriptor).WithLocation(1));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(AddSuffixDescriptor).WithLocation(2));
+        await test.RunAsync();
+    }
+
+    [Theory]
+    [InlineData("all")]
+    [InlineData("private")]
+    [InlineData("public, unknown")]
+    [InlineData("0")]
+    public async Task PrivateApiSurfaceOrFallback_RequiresSuffixOnPrivateMethodsAndLocalFunctions(string surface)
+    {
+        string source = """
+            using System.Threading.Tasks;
+
+            public class Service
+            {
+                private Task {|#0:Read|}() => null;
+
+                public void Run()
+                {
+                    Task {|#1:Load|}() => null;
+                    _ = Load();
+                }
+            }
+            """;
+
+        var test = new CSVerify.Test { TestCode = source };
+        test.TestState.AnalyzerConfigFiles.Add(("/.editorconfig", $"[*.cs]\ndotnet_code_quality.VSTHRD200.api_surface = {surface}"));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(AddSuffixDescriptor).WithLocation(0));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(AddSuffixDescriptor).WithLocation(1));
+        await test.RunAsync();
+    }
+
+    [Fact]
+    public async Task NoApiSurface_StillReportsMisleadingSuffix()
+    {
+        string source = """
+            public class Service
+            {
+                public System.Threading.Tasks.Task Read() => null;
+                public void {|#0:ResetAsync|}() { }
+            }
+            """;
+
+        var test = new CSVerify.Test { TestCode = source };
+        test.TestState.AnalyzerConfigFiles.Add(("/.editorconfig", "[*.cs]\ndotnet_code_quality.VSTHRD200.api_surface = none"));
+        test.ExpectedDiagnostics.Add(CSVerify.Diagnostic(RemoveSuffixDescriptor).WithLocation(0));
+        await test.RunAsync();
+    }
+
+    [Fact]
+    public async Task VisualBasicFriendApiSurface_RequiresSuffixOnInternalMethods()
+    {
+        string source = """
+            Imports System.Threading.Tasks
+
+            Public Class Service
+                Friend Function {|#0:Read|}() As Task
+                    Return Nothing
+                End Function
+
+                Public Function Write() As Task
+                    Return Nothing
+                End Function
+            End Class
+            """;
+
+        var test = new VBVerify.Test { TestCode = source };
+        test.TestState.AnalyzerConfigFiles.Add(("/.editorconfig", "[*.vb]\ndotnet_code_quality.VSTHRD200.api_surface = friend"));
+        test.ExpectedDiagnostics.Add(VBVerify.Diagnostic(AddSuffixDescriptor).WithLocation(0));
+        await test.RunAsync();
+    }
+
+    [Fact]
     public async Task TaskReturningMethodWithoutSuffix_GeneratesWarning()
     {
         var test = @"
